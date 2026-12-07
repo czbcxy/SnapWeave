@@ -1,6 +1,6 @@
 {
   "name": "snapweave",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "零打断跨窗口碎片收集 + 一键高颜值成果合成",
   "main": "dist-electron/main.js",
   "scripts": {
