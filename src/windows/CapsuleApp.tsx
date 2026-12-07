@@ -18,6 +18,7 @@ import {
   RotateCcw,
   Scan,
   Sparkles,
+  Trash2,
   X,
   Zap,
 } from 'lucide-react';
@@ -467,27 +468,35 @@ function PeekConsole({
 }) {
   const togglePin = useWeaveStore((s) => s.togglePin);
   const removeFragment = useWeaveStore((s) => s.removeFragment);
+  const clearBasket = useWeaveStore((s) => s.clearBasket);
+  const undoClearBasket = useWeaveStore((s) => s.undoClearBasket);
   const patchSettings = useWeaveStore((s) => s.patchSettings);
   const setCollectMode = useWeaveStore((s) => s.setCollectMode);
 
   const [needAccess, setNeedAccess] = useState(false);
   const [itemFeedback, setItemFeedback] = useState<ItemFeedback | null>(null);
   const [mergedCopied, setMergedCopied] = useState(false);
+  const [undoIds, setUndoIds] = useState<string[] | null>(null);
 
   const itemFbTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const mergedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const undoTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     return () => {
       if (itemFbTimerRef.current) clearTimeout(itemFbTimerRef.current);
       if (mergedTimerRef.current) clearTimeout(mergedTimerRef.current);
+      if (undoTimerRef.current) clearTimeout(undoTimerRef.current);
     };
   }, []);
 
-  const ordered = useMemo(
-    () => (runtime.queueOrder === 'lifo' ? [...live].reverse() : live),
-    [live, runtime.queueOrder],
-  );
+  const ordered = useMemo(() => {
+    const base = runtime.queueOrder === 'lifo' ? [...live].reverse() : live;
+    if (runtime.pasteMode === 'consume') {
+      return base.filter((f) => f.pastedAt === null || f.pinned);
+    }
+    return base;
+  }, [live, runtime.queueOrder, runtime.pasteMode]);
 
   const consumedCount = useMemo(
     () => live.filter((f) => f.pastedAt !== null && !f.pinned).length,
@@ -554,6 +563,24 @@ function PeekConsole({
     void window.snapweave.openStudio();
   };
 
+  const handleClearAll = async () => {
+    if (live.length === 0) return;
+    const ids = await clearBasket();
+    if (ids.length > 0) {
+      if (undoTimerRef.current) clearTimeout(undoTimerRef.current);
+      setUndoIds(ids);
+      undoTimerRef.current = setTimeout(() => setUndoIds(null), 4000);
+    }
+  };
+
+  const handleUndoClear = async () => {
+    if (!undoIds?.length) return;
+    const ids = undoIds;
+    if (undoTimerRef.current) clearTimeout(undoTimerRef.current);
+    setUndoIds(null);
+    await undoClearBasket(ids);
+  };
+
   return (
     <div
       onMouseEnter={onMouseEnter}
@@ -574,7 +601,7 @@ function PeekConsole({
       >
         {pinnedOpen && <GripHorizontal className="w-3.5 h-3.5 text-ink-3 shrink-0" strokeWidth={1.75} />}
         <span className="text-xs font-semibold text-ink-1">
-          拾片篮 <span className="text-ink-3 font-mono tabular-nums">({live.length})</span>
+          拾片篮 <span className="text-ink-3 font-mono tabular-nums">({ordered.length})</span>
         </span>
         <button
           type="button"
@@ -902,15 +929,28 @@ function PeekConsole({
 
       {/* 底部操作区 */}
       <div className="p-2.5 border-t border-line bg-base/50 space-y-1.5 shrink-0">
+        {undoIds && undoIds.length > 0 && (
+          <div className="px-2.5 py-1 rounded-btn bg-ink-1 text-bg-elevated text-[11px] flex items-center justify-between">
+            <span className="tabular-nums">已清空 {undoIds.length} 条碎片</span>
+            <button
+              type="button"
+              onClick={() => void handleUndoClear()}
+              className="text-accent font-medium hover:underline flex items-center gap-0.5"
+            >
+              <RotateCcw className="w-3 h-3" strokeWidth={1.75} />
+              <span>撤销</span>
+            </button>
+          </div>
+        )}
         <div className="flex items-center gap-1.5">
           <button
             type="button"
             disabled={consumedCount === 0}
             onClick={() => void window.snapweave.resetConsumed()}
-            className="flex-1 py-1 px-2 rounded-btn border border-line bg-elevated text-[11px] text-ink-2 hover:border-accent hover:text-ink-1 disabled:opacity-40 flex items-center justify-center gap-1 transition-colors"
+            className="flex-1 py-1 px-1.5 rounded-btn border border-line bg-elevated text-[11px] text-ink-2 hover:border-accent hover:text-ink-1 disabled:opacity-40 flex items-center justify-center gap-1 transition-colors"
           >
             <RotateCcw className="w-3 h-3" strokeWidth={1.75} />
-            <span className="tabular-nums">
+            <span className="tabular-nums truncate">
               重置已贴{consumedCount > 0 ? `(${consumedCount})` : ''}
             </span>
           </button>
@@ -919,7 +959,7 @@ function PeekConsole({
             disabled={ordered.length === 0}
             onClick={() => void handleCopyMerged()}
             className={[
-              'flex-1 py-1 px-2 rounded-btn border text-[11px] flex items-center justify-center gap-1 transition-colors disabled:opacity-40',
+              'flex-1 py-1 px-1.5 rounded-btn border text-[11px] flex items-center justify-center gap-1 transition-colors disabled:opacity-40',
               mergedCopied
                 ? 'border-success bg-success-soft text-success font-medium'
                 : 'border-line bg-elevated text-ink-2 hover:border-accent hover:text-ink-1',
@@ -928,14 +968,24 @@ function PeekConsole({
             {mergedCopied ? (
               <>
                 <Check className="w-3 h-3" strokeWidth={1.75} />
-                <span>已复制全文</span>
+                <span className="truncate">已复制</span>
               </>
             ) : (
               <>
                 <Copy className="w-3 h-3" strokeWidth={1.75} />
-                <span>合并复制全文</span>
+                <span className="truncate">合并复制</span>
               </>
             )}
+          </button>
+          <button
+            type="button"
+            disabled={live.length === 0}
+            onClick={() => void handleClearAll()}
+            title="一键清空拾片篮（支持 4 秒内撤销）"
+            className="py-1 px-2 rounded-btn border border-line bg-elevated text-[11px] text-ink-2 hover:border-danger hover:text-danger hover:bg-danger-soft/50 disabled:opacity-40 flex items-center justify-center gap-1 transition-colors shrink-0"
+          >
+            <Trash2 className="w-3 h-3" strokeWidth={1.75} />
+            <span>清空</span>
           </button>
         </div>
 

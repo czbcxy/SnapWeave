@@ -406,10 +406,21 @@ ipcMain.handle('basket:copy-merged', (_e, ids: string[]) => {
   clipboard.writeText(merged);
 });
 
-ipcMain.handle('paste:by-id', (_e, id: string, copyOnly = false) => pasteById(id, copyOnly));
+ipcMain.handle('paste:by-id', async (_e, id: string, copyOnly = false) => {
+  const res = await pasteById(id, copyOnly);
+  if (!copyOnly && res.ok && res.keystrokeSimulated) {
+    broadcast('store:sync');
+    refreshTray();
+  }
+  return res;
+});
 
 ipcMain.handle('paste:fragment', async (_e, id: string) => {
   const res = await pasteById(id, false);
+  if (res.ok && res.keystrokeSimulated) {
+    broadcast('store:sync');
+    refreshTray();
+  }
   return { ok: res.ok, keystroke: res.keystrokeSimulated, keystrokeSimulated: res.keystrokeSimulated };
 });
 

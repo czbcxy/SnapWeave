@@ -204,8 +204,9 @@ async function executePasteStep(
 }
 
 /**
- * 胶囊点击随意贴：不修改 pastedAt，不移动循环游标。
- * copyOnly=true 时仅写入系统剪贴板，不模拟粘贴按键。
+ * 胶囊点击粘贴：
+ * - copyOnly=true 时仅写入系统剪贴板，不模拟粘贴按键、不消耗；
+ * - 若处于 consume 消耗模式且成功模拟贴入（keystrokeSimulated=true），则自动标记软消耗（pinned 免疫）。
  */
 export async function pasteById(
   id: string,
@@ -214,7 +215,14 @@ export async function pasteById(
   const frag = basket.list().find((f) => f.id === id);
   if (!frag) return { ok: false, keystrokeSimulated: false };
 
-  return runWithPasteMutex(() => executePasteStep(frag, { copyOnly }));
+  return runWithPasteMutex(async () => {
+    const res = await executePasteStep(frag, { copyOnly });
+    if (!copyOnly && res.ok && res.keystrokeSimulated && settings.get().pasteMode === 'consume') {
+      basket.markPasted(frag.id);
+      emitRuntimeState();
+    }
+    return res;
+  });
 }
 
 export interface PasteNextResult {
