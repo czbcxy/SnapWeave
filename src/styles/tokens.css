@@ -1,38 +1,69 @@
 /* SnapWeave Design Tokens —— 02-UI-UX-DESIGN-SYSTEM.md §2 唯一定义处 */
 
 :root, [data-theme="paper"] {
-  --bg-base:        #F4F1EA;
-  --bg-elevated:    #FBFAF6;
-  --bg-sunken:      #EAE6DC;
-  --ink-1:          #23201B;
-  --ink-2:          #57524A;
-  --ink-3:          #8B8578;
-  --line:           #E0DACD;
-  --accent:         #D97E2B;
-  --accent-soft:    #F6E3CC;
-  --accent-ink:     #9C5512;
-  --danger:         #C0432F;
-  --capsule-glow:   rgba(217,126,43,.55);
+  --bg-base:        #F4F1EA;   /* 工坊主背景：温润原浆纸 */
+  --bg-elevated:    #FBFAF6;   /* 卡片与浮层表面 */
+  --bg-sunken:      #EAE5DA;   /* 画布桌垫 / 凹槽背景 */
+  --bg-hover:       #EFECE4;   /* 列表悬停态 */
+  --ink-1:          #1F1D18;   /* 一级主标题与正文 */
+  --ink-2:          #575248;   /* 二级说明文字 */
+  --ink-3:          #8C8578;   /* 三级弱化元数据/时间戳 */
+  --line:           #DFD9CC;   /* 1px 标准分割线 */
+  --line-strong:    #C9C1B0;   /* 强调边框 */
+  --accent:         #D47424;   /* 核心琥珀橙 */
+  --accent-soft:    #F7E5D2;   /* 琥珀浅底（选中/溯源脉冲） */
+  --accent-ink:     #964D10;   /* 琥珀深色文字 */
+  --success:        #2A7B4C;   /* 复制成功 / 粘贴完成反馈绿 */
+  --success-soft:   #DEF2E6;
+  --danger:         #C23E2B;   /* 急停警示 / 删除红 */
+  --danger-soft:    #FADFD9;
+  --capsule-glow:   rgba(212, 116, 36, 0.45);
 }
+
 [data-theme="obsidian"] {
-  --bg-base:#15140F; --bg-elevated:#1E1C16; --bg-sunken:#0E0D0A;
-  --ink-1:#EDE8DC; --ink-2:#B5AFA1; --ink-3:#7C766A;
-  --line:#333026; --accent:#E8923E; --accent-soft:#3D2C17;
-  --accent-ink:#F0A95C; --danger:#D9624C;
-  --capsule-glow:rgba(232,146,62,.5);
+  --bg-base:        #141310;
+  --bg-elevated:    #1D1B17;
+  --bg-sunken:      #0D0C0A;
+  --bg-hover:       #26231D;
+  --ink-1:          #EFECE4;
+  --ink-2:          #B5AEA0;
+  --ink-3:          #787266;
+  --line:           #2E2B24;
+  --line-strong:    #454035;
+  --accent:         #E88D38;
+  --accent-soft:    #382716;
+  --accent-ink:     #F5AB62;
+  --success:        #47A76E;
+  --success-soft:   #193324;
+  --danger:         #E05A47;
+  --danger-soft:    #3B1C18;
+  --capsule-glow:   rgba(232, 141, 56, 0.45);
 }
+
 [data-theme="swiss"] {
-  --bg-base:#FFFFFF; --bg-elevated:#FFFFFF; --bg-sunken:#F4F4F2;
-  --ink-1:#111111; --ink-2:#4A4A48; --ink-3:#9A9A96;
-  --line:#E6E6E2; --accent:#E0582A; --accent-soft:#FDE9E2;
-  --accent-ink:#B23E18; --danger:#C03828;
-  --capsule-glow:rgba(224,88,42,.5);
+  --bg-base:        #F7F7F5;
+  --bg-elevated:    #FFFFFF;
+  --bg-sunken:      #EFEFEC;
+  --bg-hover:       #F2F2EF;
+  --ink-1:          #111111;
+  --ink-2:          #484846;
+  --ink-3:          #8E8E8A;
+  --line:           #E4E4E0;
+  --line-strong:    #CCCCC6;
+  --accent:         #DC4C22;   /* 瑞士国际主义朱红橙 */
+  --accent-soft:    #FDE8E1;
+  --accent-ink:     #A63413;
+  --success:        #1F7A4C;
+  --success-soft:   #DCF2E6;
+  --danger:         #C83228;
+  --danger-soft:    #FCE2E0;
+  --capsule-glow:   rgba(220, 76, 34, 0.42);
 }
 
 :root {
-  --font-ui:   "SF Pro Text","PingFang SC","Microsoft YaHei UI",system-ui,sans-serif;
-  --font-serif:"Source Han Serif SC","Noto Serif CJK SC","Songti SC",serif;
-  --font-mono: "SF Mono","JetBrains Mono",Consolas,monospace;
+  --font-ui:    "Inter", "SF Pro Text", "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei UI", system-ui, sans-serif;
+  --font-serif: "Source Han Serif SC", "Noto Serif CJK SC", "Songti SC", "Georgia", serif;
+  --font-mono:  "JetBrains Mono", "SF Mono", "Cascadia Mono", Consolas, monospace;
 
   --fs-xs:11px; --fs-sm:12.5px; --fs-md:14px; --fs-lg:17px;
   --fs-xl:22px; --fs-xxl:30px;
@@ -41,12 +72,15 @@
   --space-1:4px; --space-2:8px; --space-3:12px; --space-4:16px;
   --space-6:24px; --space-8:32px; --space-10:40px;
 
-  --r-pill:999px; --r-card:10px; --r-item:8px; --r-btn:6px;
+  --r-pill: 999px;
+  --r-card: 12px;
+  --r-item: 8px;
+  --r-btn:  6px;
 
-  --shadow-card:0 1px 2px rgba(35,32,27,.05),0 2px 12px rgba(35,32,27,.06);
-  --shadow-pop: 0 4px 24px rgba(35,32,27,.12);
+  --shadow-card: 0 1px 2px rgba(25, 22, 18, 0.05), 0 6px 20px rgba(25, 22, 18, 0.06);
+  --shadow-pop:  0 8px 30px rgba(25, 22, 18, 0.16), 0 1px 3px rgba(25, 22, 18, 0.08);
 
-  --ease-out:cubic-bezier(.22,.9,.3,1);
-  --ease-spring:cubic-bezier(.34,1.4,.4,1);
+  --ease-out:    cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-spring: cubic-bezier(0.32, 1.28, 0.38, 1);
   --dur-fast:120ms; --dur-med:220ms; --dur-slow:320ms;
 }

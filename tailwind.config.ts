@@ -1,25 +1,36 @@
 import type { Config } from 'tailwindcss';
 
 export default {
-  content: ['./index.html', './capsule.html', './studio.html', './export.html', './src/**/*.{ts,tsx}'],
+  content: ['./index.html', './capsule.html', './studio.html', './export.html', './snip.html', './src/**/*.{ts,tsx}'],
   theme: {
     extend: {
       colors: {
         base: 'var(--bg-base)',
         elevated: 'var(--bg-elevated)',
         sunken: 'var(--bg-sunken)',
+        hover: 'var(--bg-hover)',
         ink: {
           1: 'var(--ink-1)',
           2: 'var(--ink-2)',
           3: 'var(--ink-3)',
         },
-        line: 'var(--line)',
+        line: {
+          DEFAULT: 'var(--line)',
+          strong: 'var(--line-strong)',
+        },
         accent: {
           DEFAULT: 'var(--accent)',
           soft: 'var(--accent-soft)',
           ink: 'var(--accent-ink)',
         },
-        danger: 'var(--danger)',
+        success: {
+          DEFAULT: 'var(--success)',
+          soft: 'var(--success-soft)',
+        },
+        danger: {
+          DEFAULT: 'var(--danger)',
+          soft: 'var(--danger-soft)',
+        },
       },
       fontFamily: {
         ui: 'var(--font-ui)',

@@ -73,8 +73,9 @@ export async function finishSnip(rect: { x: number; y: number; w: number; h: num
     width: Math.round(rect.w * sf),
     height: Math.round(rect.h * sf),
   });
+  const pngBuffer = crop.toPNG();
   const id = nanoid(10);
-  fs.writeFileSync(path.join(fragmentsDir(), `${id}.png`), crop.toPNG());
+  fs.writeFileSync(path.join(fragmentsDir(), `${id}.png`), pngBuffer);
   const source = await captureSourceContext();
   return {
     id,
@@ -83,9 +84,11 @@ export async function finishSnip(rect: { x: number; y: number; w: number; h: num
     text: `[截图 ${Math.round(rect.w)}×${Math.round(rect.h)}]`,
     imagePath: `fragments/${id}.png`,
     truncated: false,
-    sha1: crypto.createHash('sha1').update(crop.toPNG()).digest('hex'),
+    sha1: crypto.createHash('sha1').update(pngBuffer).digest('hex'),
     source,
     collectedAt: Date.now(),
+    pinned: false,
+    pastedAt: null,
     archived: false,
   };
 }
@@ -114,9 +117,10 @@ export async function captureScreenFragment(): Promise<Fragment | null> {
   const img = src.thumbnail;
   if (img.isEmpty()) return null;
 
+  const pngBuffer = img.toPNG();
   const id = nanoid(10);
-  fs.writeFileSync(path.join(fragmentsDir(), `${id}.png`), img.toPNG());
-  clipboard.writeImage(nativeImage.createFromBuffer(img.toPNG()));
+  fs.writeFileSync(path.join(fragmentsDir(), `${id}.png`), pngBuffer);
+  clipboard.writeImage(nativeImage.createFromBuffer(pngBuffer));
 
   const source = await captureSourceContext();
   return {
@@ -126,9 +130,11 @@ export async function captureScreenFragment(): Promise<Fragment | null> {
     text: `[屏幕截图 ${display.size.width}×${display.size.height}]`,
     imagePath: `fragments/${id}.png`,
     truncated: false,
-    sha1: crypto.createHash('sha1').update(img.toPNG()).digest('hex'),
+    sha1: crypto.createHash('sha1').update(pngBuffer).digest('hex'),
     source,
     collectedAt: Date.now(),
+    pinned: false,
+    pastedAt: null,
     archived: false,
   };
 }

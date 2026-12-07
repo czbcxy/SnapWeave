@@ -2,6 +2,8 @@ import { createRoot } from 'react-dom/client';
 import { useEffect, useRef, useState } from 'react';
 import '../styles/global.css';
 
+document.body.classList.add('transparent-window');
+
 interface Rect { x: number; y: number; w: number; h: number }
 
 function SnipApp() {

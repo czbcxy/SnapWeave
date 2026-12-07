@@ -1,48 +1,65 @@
 import { BrowserWindow, screen } from 'electron';
 import path from 'node:path';
+import type { Fragment, FragmentKind } from '../../src/types/schema';
 
+export const CAPSULE_WIN_W = 320;
+export const CAPSULE_WIN_H = 560;
+const WATCHDOG_MS = 250;
+const LEAVE_MARGIN_PX = 20;
 
-
-const COLLAPSED_W = 6;
-const COLLAPSED_H = 120;
-const PEEK_W = 220;
-const PEEK_H = 480;
-const EDGE = 0;
-const HOT_ZONE = 24;
-const POLL_MS = 30;
+export interface CapsuleToastPayload {
+  id?: string;
+  kind: FragmentKind | 'info';
+  text: string;
+  imagePath?: string;
+  appName?: string | null;
+  domain?: string | null;
+  count?: number;
+}
 
 let win: BrowserWindow | null = null;
-let hoverTimer: NodeJS.Timeout | null = null;
-let peek = false;
+let watchdogTimer: NodeJS.Timeout | null = null;
+let ignoreMouse = true;
+let capsulePinned = false;
 
-function rendererUrl(page: string) {
+function rendererUrl(page: string): string {
   const dev = process.env['VITE_DEV_SERVER_URL'];
   if (dev) return `${dev}/${page}.html`;
   return path.join(__dirname, `../dist/${page}.html`);
 }
 
-function rightEdgeBounds(w: number, h: number) {
+function getFixedDockPosition(): { x: number; y: number } {
   const cursor = screen.getCursorScreenPoint();
   const display = screen.getDisplayNearestPoint(cursor);
-  const wa = display.workArea; // 已避让刘海/Dock
+  const wa = display.workArea;
   return {
-    x: wa.x + wa.width - w - EDGE,
-    y: wa.y + Math.round((wa.height - h) / 2),
-    width: w,
-    height: h,
+    x: wa.x + wa.width - CAPSULE_WIN_W,
+    y: wa.y + Math.round((wa.height - CAPSULE_WIN_H) / 2),
   };
 }
 
-export function createCapsuleWindow() {
+function repositionIfNeeded(): void {
+  if (!win || win.isDestroyed()) return;
+  const { x, y } = getFixedDockPosition();
+  win.setPosition(x, y, false);
+}
+
+export function createCapsuleWindow(): BrowserWindow {
+  const { x, y } = getFixedDockPosition();
+
   win = new BrowserWindow({
-    ...rightEdgeBounds(COLLAPSED_W, COLLAPSED_H),
+    x,
+    y,
+    width: CAPSULE_WIN_W,
+    height: CAPSULE_WIN_H,
     frame: false,
     transparent: true,
-    alwaysOnTop: true,
+    hasShadow: false,
     focusable: false,
     skipTaskbar: true,
+    alwaysOnTop: true,
     resizable: false,
-    hasShadow: false,
+    type: process.platform === 'darwin' ? 'panel' : 'toolbar',
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       sandbox: false,
@@ -51,51 +68,120 @@ export function createCapsuleWindow() {
   });
 
   const url = rendererUrl('capsule');
-  if (url.startsWith('http')) win.loadURL(url);
-  else win.loadFile(url);
+  if (url.startsWith('http')) void win.loadURL(url);
+  else void win.loadFile(url);
 
   if (process.platform === 'darwin') {
     win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
     win.setAlwaysOnTop(true, 'screen-saver');
+  } else {
+    win.setAlwaysOnTop(true, 'screen-saver');
   }
-  win.setIgnoreMouseEvents(true, { forward: true });
-  win.on('closed', () => (win = null));
 
-  // 光标贴近右缘 → 展开 PEEK；离开 → 恢复穿透并收起
-  hoverTimer = setInterval(() => {
-    if (!win || win.isDestroyed()) return;
+  setCapsuleMouseIgnore(true);
+
+  const onDisplayChanged = () => repositionIfNeeded();
+  screen.on('display-metrics-changed', onDisplayChanged);
+  screen.on('display-added', onDisplayChanged);
+  screen.on('display-removed', onDisplayChanged);
+
+  watchdogTimer = setInterval(() => {
+    if (capsulePinned || ignoreMouse || !win || win.isDestroyed()) return;
     const p = screen.getCursorScreenPoint();
-    const display = screen.getDisplayNearestPoint(p);
-    const wa = display.workArea;
-    const nearEdge = p.x >= wa.x + wa.width - HOT_ZONE && p.x <= wa.x + wa.width;
     const b = win.getBounds();
-    const inWindow = p.x >= b.x && p.x <= b.x + b.width && p.y >= b.y && p.y <= b.y + b.height;
+    const outsideWithMargin =
+      p.x < b.x - LEAVE_MARGIN_PX ||
+      p.x > b.x + b.width + LEAVE_MARGIN_PX ||
+      p.y < b.y - LEAVE_MARGIN_PX ||
+      p.y > b.y + b.height + LEAVE_MARGIN_PX;
 
-    if (!peek && nearEdge) {
-      peek = true;
-      win.setBounds(rightEdgeBounds(PEEK_W, PEEK_H));
-      win.setIgnoreMouseEvents(false);
-      win.webContents.send('capsule:state', 'peek');
-    } else if (peek && !inWindow && !nearEdge) {
-      peek = false;
-      win.setIgnoreMouseEvents(true, { forward: true });
-      win.setBounds(rightEdgeBounds(COLLAPSED_W, COLLAPSED_H));
+    if (outsideWithMargin) {
+      setCapsuleMouseIgnore(true);
       win.webContents.send('capsule:state', 'idle');
     }
-  }, POLL_MS);
+  }, WATCHDOG_MS);
+
+  win.on('closed', () => {
+    if (watchdogTimer) {
+      clearInterval(watchdogTimer);
+      watchdogTimer = null;
+    }
+    screen.removeListener('display-metrics-changed', onDisplayChanged);
+    screen.removeListener('display-added', onDisplayChanged);
+    screen.removeListener('display-removed', onDisplayChanged);
+    win = null;
+  });
 
   return win;
 }
 
-/** 吞入反馈：不弹窗、不抢焦，只通知渲染层播微光 */
-export function flashCapsule() {
-  win?.webContents.send('capsule:state', 'flash');
+export function setCapsuleMouseIgnore(ignore: boolean): void {
+  ignoreMouse = ignore;
+  if (!win || win.isDestroyed()) return;
+  if (ignore) {
+    win.setIgnoreMouseEvents(true, { forward: true });
+  } else {
+    win.setIgnoreMouseEvents(false);
+  }
 }
 
-export function capsuleExitPeek() {
-  peek = false;
+export function getCapsuleWindow(): BrowserWindow | null {
+  return win;
+}
+
+function toToastPayload(
+  input?: Fragment | CapsuleToastPayload,
+  count?: number,
+): CapsuleToastPayload | null {
+  if (!input) return null;
+  if ('source' in input) {
+    return {
+      id: input.id,
+      kind: input.kind,
+      text: input.text,
+      imagePath: input.imagePath,
+      appName: input.source.appName,
+      domain: input.source.domain,
+      ...(typeof count === 'number' ? { count } : {}),
+    };
+  }
+  return {
+    ...input,
+    ...(typeof count === 'number' && input.count === undefined ? { count } : {}),
+  };
+}
+
+/** 吞入反馈：向渲染层发送 capsule:toast (1.4s 吐司预览) 并保持向后兼容 capsule:state */
+export function flashCapsule(fragmentSummary?: Fragment | CapsuleToastPayload, count?: number): void {
   if (!win || win.isDestroyed()) return;
-  win.setIgnoreMouseEvents(true, { forward: true });
-  win.setBounds(rightEdgeBounds(COLLAPSED_W, COLLAPSED_H));
+  const payload = toToastPayload(fragmentSummary, count);
+  win.webContents.send('capsule:toast', payload);
+  win.webContents.send('capsule:state', 'flash');
+}
+
+export function setCapsulePinned(pinned: boolean): void {
+  capsulePinned = pinned;
+  if (pinned) {
+    setCapsuleMouseIgnore(false);
+  } else {
+    repositionIfNeeded();
+  }
+}
+
+export function moveCapsuleBy(dx: number, dy: number): void {
+  if (!win || win.isDestroyed()) return;
+  const b = win.getBounds();
+  const display = screen.getDisplayMatching(b);
+  const wa = display.workArea;
+  const nextX = Math.min(Math.max(Math.round(b.x + dx), wa.x), wa.x + wa.width - b.width);
+  const nextY = Math.min(Math.max(Math.round(b.y + dy), wa.y), wa.y + wa.height - b.height);
+  win.setPosition(nextX, nextY, false);
+}
+
+export function capsuleExitPeek(): void {
+  capsulePinned = false;
+  repositionIfNeeded();
+  setCapsuleMouseIgnore(true);
+  if (!win || win.isDestroyed()) return;
   win.webContents.send('capsule:state', 'idle');
 }

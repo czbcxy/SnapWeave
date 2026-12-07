@@ -9,9 +9,19 @@ html, body, #root {
   margin: 0;
   font-family: var(--font-ui);
   color: var(--ink-1);
-  background: var(--bg-base);
   -webkit-font-smoothing: antialiased;
   user-select: none;
+}
+
+body {
+  background: var(--bg-base);
+}
+
+/* 透明窗（capsule / snip）：根节点必须透明，仅面板自身上色 */
+body.transparent-window,
+body.transparent-window #root,
+html:has(body.transparent-window) {
+  background: transparent !important;
 }
 
 ::-webkit-scrollbar { display: none; }

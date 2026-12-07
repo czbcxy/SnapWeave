@@ -1,146 +1,442 @@
-import { clipboard, nativeImage } from 'electron';
+import { app, clipboard, nativeImage, systemPreferences } from 'electron';
 import { execFile } from 'node:child_process';
-import fs from 'node:fs';
 import path from 'node:path';
-import { app } from 'electron';
-import type { Fragment } from '../../src/types/schema';
-import { basket } from '../storage/localStore';
+import type { BurstSeparator, Fragment, PasteRuntimeState } from '../../src/types/schema';
+import { basket, settings } from '../storage/localStore';
+import { sendInputKeyCombo } from './win32Native';
 
-const PASTE_ALL_INTERVAL = 350;
-const PASTE_ALL_MAX = 200;
+const PASTE_BURST_MAX = 200;
 
-/** 队列：暂存篮中未归档碎片，FIFO（先入先出 = 最旧一条） */
-export function queueList(): Fragment[] {
-  return basket.list().filter((f) => !f.archived).reverse();
+export interface PasterHooks {
+  suppress: (ms?: number) => void;
+  onRuntimeChange?: (state: PasteRuntimeState) => void;
+  onBurstActiveChange?: (active: boolean) => void;
 }
 
-export function queueLength(): number {
-  return queueList().length;
+let hooks: PasterHooks = {
+  suppress: () => {},
+};
+
+let cycleCursorId: string | null = null;
+let burstRunning = false;
+let burstAbortFlag = false;
+let burstProgress: { current: number; total: number } | null = null;
+const sessionPinnedPasted = new Set<string>();
+
+let isPastingMutex = false;
+let mutexChain: Promise<void> = Promise.resolve();
+
+export function configurePaster(nextHooks: PasterHooks): void {
+  hooks = nextHooks;
 }
 
-/** 模拟 Cmd/Ctrl+V —— 需要辅助功能权限（macOS）。返回是否成功执行 */
-async function simulatePasteKeystroke(): Promise<boolean> {
-  if (process.platform === 'darwin') {
-    return exec('osascript', [
-      '-e',
-      'tell application "System Events" to keystroke "v" using command down',
-    ]);
-  }
-  if (process.platform === 'win32') {
-    return exec('powershell', [
-      '-NoProfile', '-Command',
-      'Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait("^v")',
-    ]);
-  }
-  return false;
+export function isPastingBusy(): boolean {
+  return isPastingMutex;
 }
 
-function exec(file: string, args: string[]) {
-  return new Promise<boolean>((resolve) => {
-    execFile(file, args, { timeout: 2000 }, (err) => resolve(!err));
+async function runWithPasteMutex<T>(fn: () => Promise<T>): Promise<T> {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
   });
+  const prev = mutexChain;
+  mutexChain = prev.then(() => gate);
+  await prev;
+  isPastingMutex = true;
+  try {
+    return await fn();
+  } finally {
+    isPastingMutex = false;
+    release();
+  }
 }
 
-/** 把碎片内容写入系统剪贴板 */
-function writeFragmentToClipboard(f: Fragment, suppress: () => void) {
-  suppress();
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function sleepAbortable(ms: number): Promise<void> {
+  const end = Date.now() + ms;
+  while (!burstAbortFlag && Date.now() < end) {
+    await sleep(Math.min(25, end - Date.now()));
+  }
+}
+
+/** 根据 settings.queueOrder ('fifo' | 'lifo') 返回未归档碎片队列 */
+export function getOrderedQueue(): Fragment[] {
+  const active = basket.list();
+  const order = settings.get().queueOrder;
+  return order === 'lifo' ? [...active].reverse() : active;
+}
+
+function resolveValidCycleCursor(queue: Fragment[]): string | null {
+  if (queue.length === 0) {
+    cycleCursorId = null;
+    return null;
+  }
+  if (cycleCursorId && queue.some((f) => f.id === cycleCursorId)) {
+    return cycleCursorId;
+  }
+  cycleCursorId = queue[0].id;
+  return cycleCursorId;
+}
+
+export function getRuntimeState(): PasteRuntimeState {
+  const s = settings.get();
+  const queue = getOrderedQueue();
+  const validCursor = resolveValidCycleCursor(queue);
+  return {
+    collectMode: s.collectMode,
+    pasteMode: s.pasteMode,
+    queueOrder: s.queueOrder,
+    burstSeparator: s.burstSeparator,
+    cycleCursorId: validCursor,
+    burstRunning,
+    burstProgress,
+  };
+}
+
+export function emitRuntimeState(): void {
+  hooks.onRuntimeChange?.(getRuntimeState());
+}
+
+export function setCycleCursor(id: string): void {
+  const queue = getOrderedQueue();
+  if (queue.some((f) => f.id === id)) {
+    cycleCursorId = id;
+  } else {
+    resolveValidCycleCursor(queue);
+  }
+  emitRuntimeState();
+}
+
+export function resetConsumed(): void {
+  basket.resetConsumed();
+  sessionPinnedPasted.clear();
+  emitRuntimeState();
+}
+
+function writeFragmentToClipboard(f: Fragment, pasteFormat: 'plain' | 'rich'): void {
   if ((f.kind === 'image' || f.kind === 'snip') && f.imagePath) {
-    const img = nativeImage.createFromPath(path.join(app.getPath('userData'), f.imagePath));
-    if (!img.isEmpty()) return clipboard.writeImage(img);
+    const absPath = path.join(app.getPath('userData'), f.imagePath);
+    const img = nativeImage.createFromPath(absPath);
+    if (!img.isEmpty()) {
+      clipboard.writeImage(img);
+      return;
+    }
+  }
+  if (f.kind === 'file' && f.filePaths?.length) {
+    clipboard.writeText(f.filePaths.join('\n'));
+    return;
+  }
+  if (f.kind === 'rich' && f.html && pasteFormat === 'rich') {
+    clipboard.write({ text: f.text, html: f.html });
+    return;
   }
   clipboard.writeText(f.text);
 }
 
-/** 循环游标（cycle 模式使用） */
-let cycleIndex = 0;
+function execShort(file: string, args: string[], timeout = 1500): Promise<boolean> {
+  return new Promise<boolean>((resolve) => {
+    execFile(file, args, { timeout }, (err) => resolve(!err));
+  });
+}
 
-export function resetCycle() {
-  cycleIndex = 0;
+async function simulateKeyAction(action: 'paste' | 'enter' | 'tab'): Promise<boolean> {
+  if (process.platform === 'win32') {
+    if (sendInputKeyCombo(action)) return true;
+    // 仅当 koffi 不可用时降级 SendKeys
+    const sendKeyMap: Record<typeof action, string> = {
+      paste: '^v',
+      enter: '{ENTER}',
+      tab: '{TAB}',
+    };
+    return execShort(
+      'powershell',
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        `Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('${sendKeyMap[action]}')`,
+      ],
+      1200,
+    );
+  }
+
+  if (process.platform === 'darwin') {
+    if (!systemPreferences.isTrustedAccessibilityClient(false)) {
+      return false;
+    }
+    const scriptMap: Record<typeof action, string> = {
+      paste: 'tell application "System Events" to keystroke "v" using command down',
+      enter: 'tell application "System Events" to key code 36',
+      tab: 'tell application "System Events" to key code 48',
+    };
+    return execShort('/usr/bin/osascript', ['-e', scriptMap[action]], 1500);
+  }
+
+  return false;
+}
+
+async function executePasteStep(
+  frag: Fragment,
+  options: { copyOnly?: boolean; separator?: BurstSeparator } = {},
+): Promise<{ ok: boolean; keystrokeSimulated: boolean }> {
+  const s = settings.get();
+
+  hooks.suppress(900);
+  writeFragmentToClipboard(frag, s.pasteFormat);
+
+  if (options.copyOnly) {
+    return { ok: true, keystrokeSimulated: false };
+  }
+
+  await sleep(35);
+  const keystrokeSimulated = await simulateKeyAction('paste');
+  await sleep(60);
+
+  if (keystrokeSimulated && (options.separator === 'enter' || options.separator === 'tab')) {
+    await simulateKeyAction(options.separator);
+    await sleep(40);
+  }
+
+  return { ok: true, keystrokeSimulated };
 }
 
 /**
- * 随意贴：把指定碎片写入剪贴板 + 模拟 Cmd+V，**不出队、不动游标**。
- * 配合胶囊窗 focusable:false，点击碎片时目标窗口保持焦点。
+ * 胶囊点击随意贴：不修改 pastedAt，不移动循环游标。
+ * copyOnly=true 时仅写入系统剪贴板，不模拟粘贴按键。
  */
-export async function pasteFragmentById(
+export async function pasteById(
   id: string,
-  suppress: () => void,
-): Promise<{ ok: boolean; keystroke: boolean }> {
-  const frag = basket.list().find((f) => f.id === id && !f.archived);
-  if (!frag) return { ok: false, keystroke: false };
-  writeFragmentToClipboard(frag, suppress);
-  const keystroke = await simulatePasteKeystroke();
-  return { ok: true, keystroke };
+  copyOnly = false,
+): Promise<{ ok: boolean; keystrokeSimulated: boolean }> {
+  const frag = basket.list().find((f) => f.id === id);
+  if (!frag) return { ok: false, keystrokeSimulated: false };
+
+  return runWithPasteMutex(() => executePasteStep(frag, { copyOnly }));
+}
+
+export interface PasteNextResult {
+  ok: boolean;
+  fragment: Fragment;
+  keystrokeSimulated: boolean;
 }
 
 /**
- * 回贴下一条：写剪贴板 → 模拟 Cmd+V → 出队（consume）或游标+1（cycle）。
- * 返回 null 表示队列已空。
+ * 顺序单步贴（Alt+V）：
+ * - consume：取第一条未贴碎片，贴出后软消耗（pinned 免疫）
+ * - cycle：按 cycleCursorId 贴出并推进到下一条
  */
-export async function pasteNext(
-  suppress: () => void,
-  mode: 'consume' | 'cycle' = 'consume',
-): Promise<{ pasted: Fragment; index: number; remaining: number; total: number } | null> {
-  const q = queueList();
-  if (!q.length) {
-    cycleIndex = 0;
-    return null;
+export async function pasteNext(): Promise<PasteNextResult | null> {
+  return runWithPasteMutex(async () => {
+    const s = settings.get();
+    const queue = getOrderedQueue();
+    if (queue.length === 0) {
+      cycleCursorId = null;
+      emitRuntimeState();
+      return null;
+    }
+
+    if (s.pasteMode === 'cycle') {
+      const validId = resolveValidCycleCursor(queue);
+      const curIdx = Math.max(
+        0,
+        queue.findIndex((f) => f.id === validId),
+      );
+      const frag = queue[curIdx];
+      const nextFrag = queue[(curIdx + 1) % queue.length];
+      cycleCursorId = nextFrag.id;
+
+      const stepRes = await executePasteStep(frag);
+      emitRuntimeState();
+      return { ok: stepRes.ok, fragment: frag, keystrokeSimulated: stepRes.keystrokeSimulated };
+    }
+
+    // consume 模式
+    const frag = queue.find((f) => f.pastedAt === null && !sessionPinnedPasted.has(f.id));
+    if (!frag) {
+      return null;
+    }
+
+    const stepRes = await executePasteStep(frag);
+    if (frag.pinned) {
+      sessionPinnedPasted.add(frag.id);
+    } else {
+      basket.markPasted(frag.id);
+    }
+    emitRuntimeState();
+    return { ok: stepRes.ok, fragment: frag, keystrokeSimulated: stepRes.keystrokeSimulated };
+  });
+}
+
+function markConsumedInMemoryOrStore(frag: Fragment): void {
+  if (frag.pinned) {
+    sessionPinnedPasted.add(frag.id);
+  } else {
+    basket.markPasted(frag.id);
   }
-  const frag = mode === 'cycle' ? q[cycleIndex % q.length] : q[0];
-  writeFragmentToClipboard(frag, suppress);
-  const ok = await simulatePasteKeystroke();
-  void ok;
-  if (mode === 'cycle') {
-    cycleIndex = (cycleIndex + 1) % q.length;
-    return { pasted: frag, index: cycleIndex, remaining: q.length, total: q.length };
+}
+
+async function pasteMergedLines(targets: Fragment[]): Promise<void> {
+  const merged = targets.map((f) => f.text.trim()).filter(Boolean).join('\n');
+  if (!merged) return;
+
+  await runWithPasteMutex(async () => {
+    hooks.suppress(900);
+    clipboard.writeText(merged);
+    await sleep(35);
+    await simulateKeyAction('paste');
+    await sleep(60);
+  });
+}
+
+/**
+ * 启动智能连发（Alt+Shift+V）：
+ * 支持 enter / tab / none / merge_lines 四种分隔动作。
+ * 进入连发时注册临时全局 Esc 急停热键并广播运行态。
+ */
+export async function startBurst(): Promise<void> {
+  if (burstRunning) return;
+
+  const s = settings.get();
+  const initialQueue = getOrderedQueue();
+  if (initialQueue.length === 0) return;
+
+  if (s.pasteMode === 'consume') {
+    const targets = initialQueue.filter((f) => f.pastedAt === null && !sessionPinnedPasted.has(f.id));
+    if (targets.length === 0) return;
+
+    const allTextLike = targets.every((f) => f.kind !== 'image' && f.kind !== 'snip');
+    if (s.burstSeparator === 'merge_lines' && allTextLike) {
+      burstRunning = true;
+      burstAbortFlag = false;
+      burstProgress = { current: 1, total: 1 };
+      hooks.onBurstActiveChange?.(true);
+      emitRuntimeState();
+      try {
+        await pasteMergedLines(targets);
+        if (!burstAbortFlag) {
+          targets.forEach(markConsumedInMemoryOrStore);
+        }
+      } finally {
+        burstRunning = false;
+        burstAbortFlag = false;
+        burstProgress = null;
+        hooks.onBurstActiveChange?.(false);
+        emitRuntimeState();
+      }
+      return;
+    }
+
+    const total = Math.min(targets.length, PASTE_BURST_MAX);
+    const sep: BurstSeparator = s.burstSeparator === 'merge_lines' ? 'none' : s.burstSeparator;
+
+    burstRunning = true;
+    burstAbortFlag = false;
+    burstProgress = { current: 0, total };
+    hooks.onBurstActiveChange?.(true);
+    emitRuntimeState();
+
+    try {
+      for (let i = 0; i < total; i++) {
+        if (burstAbortFlag) break;
+        const frag = targets[i];
+        burstProgress = { current: i + 1, total };
+        emitRuntimeState();
+
+        await runWithPasteMutex(async () => {
+          if (burstAbortFlag) return;
+          await executePasteStep(frag, { separator: sep });
+        });
+
+        if (burstAbortFlag) break;
+        markConsumedInMemoryOrStore(frag);
+        emitRuntimeState();
+
+        if (i < total - 1) {
+          const waitMs = Math.max(40, s.burstIntervalMs - 100);
+          await sleepAbortable(waitMs);
+        }
+      }
+    } finally {
+      burstRunning = false;
+      burstAbortFlag = false;
+      burstProgress = null;
+      hooks.onBurstActiveChange?.(false);
+      emitRuntimeState();
+    }
+    return;
   }
-  basket.remove(frag.id);
-  return { pasted: frag, index: 0, remaining: queueLength(), total: queueLength() };
-}
 
-/** 连发回贴（consume）：每 350ms 一条直到队空；onTick 可更新胶囊计数 */
-export async function pasteAll(
-  suppress: () => void,
-  onTick?: (remaining: number) => void,
-): Promise<number> {
-  let n = 0;
-  while (queueLength() && n < PASTE_ALL_MAX) {
-    const r = await pasteNext(suppress, 'consume');
-    if (!r) break;
-    n++;
-    onTick?.(r.remaining);
-    await new Promise((res) => setTimeout(res, PASTE_ALL_INTERVAL));
+  // cycle 模式连发
+  const allTextLike = initialQueue.every((f) => f.kind !== 'image' && f.kind !== 'snip');
+  if (s.burstSeparator === 'merge_lines' && allTextLike) {
+    burstRunning = true;
+    burstAbortFlag = false;
+    burstProgress = { current: 1, total: 1 };
+    hooks.onBurstActiveChange?.(true);
+    emitRuntimeState();
+    try {
+      await pasteMergedLines(initialQueue);
+    } finally {
+      burstRunning = false;
+      burstAbortFlag = false;
+      burstProgress = null;
+      hooks.onBurstActiveChange?.(false);
+      emitRuntimeState();
+    }
+    return;
   }
-  return n;
+
+  const sep: BurstSeparator = s.burstSeparator === 'merge_lines' ? 'none' : s.burstSeparator;
+  burstRunning = true;
+  burstAbortFlag = false;
+  let count = 0;
+  burstProgress = { current: 0, total: initialQueue.length };
+  hooks.onBurstActiveChange?.(true);
+  emitRuntimeState();
+
+  try {
+    while (!burstAbortFlag && count < PASTE_BURST_MAX) {
+      const queue = getOrderedQueue();
+      if (queue.length === 0) break;
+
+      const validId = resolveValidCycleCursor(queue);
+      const curIdx = Math.max(
+        0,
+        queue.findIndex((f) => f.id === validId),
+      );
+      const frag = queue[curIdx];
+      cycleCursorId = queue[(curIdx + 1) % queue.length].id;
+
+      count += 1;
+      burstProgress = { current: count, total: queue.length };
+      emitRuntimeState();
+
+      await runWithPasteMutex(async () => {
+        if (burstAbortFlag) return;
+        await executePasteStep(frag, { separator: sep });
+      });
+
+      if (burstAbortFlag) break;
+      const waitMs = Math.max(40, s.burstIntervalMs - 100);
+      await sleepAbortable(waitMs);
+    }
+  } finally {
+    burstRunning = false;
+    burstAbortFlag = false;
+    burstProgress = null;
+    hooks.onBurstActiveChange?.(false);
+    emitRuntimeState();
+  }
 }
 
-// ---------- 循环连发（cycle）：按一次启动，再按一次停止 ----------
-let cycleTimer: NodeJS.Timeout | null = null;
-let cycleCount = 0;
-
-export function isCycleRunning() {
-  return cycleTimer !== null;
-}
-
-export function stopCycle() {
-  if (cycleTimer) clearInterval(cycleTimer);
-  cycleTimer = null;
-  const n = cycleCount;
-  cycleCount = 0;
-  cycleIndex = 0;
-  return n;
-}
-
-/** 启动循环连发：每 350ms 贴队列下一条（轮询游标，永不消耗）。再按一次停止。 */
-export function startCycle(suppress: () => void, onTick?: (count: number) => void) {
-  if (cycleTimer || !queueLength()) return false;
-  cycleIndex = 0;
-  cycleCount = 0;
-  cycleTimer = setInterval(async () => {
-    const r = await pasteNext(suppress, 'cycle');
-    if (!r) return stopCycle();
-    cycleCount++;
-    onTick?.(cycleCount);
-  }, PASTE_ALL_INTERVAL);
-  return true;
+export function stopBurst(): void {
+  if (!burstRunning && !burstAbortFlag) return;
+  burstAbortFlag = true;
+  burstRunning = false;
+  burstProgress = null;
+  hooks.onBurstActiveChange?.(false);
+  emitRuntimeState();
 }

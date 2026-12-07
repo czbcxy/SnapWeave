@@ -1,23 +1,23 @@
 import { BrowserWindow } from 'electron';
 import path from 'node:path';
 
-
-
 let win: BrowserWindow | null = null;
 
-function rendererUrl(page: string) {
+function rendererUrl(page: string): string {
   const dev = process.env['VITE_DEV_SERVER_URL'];
   if (dev) return `${dev}/${page}.html`;
   return path.join(__dirname, `../dist/${page}.html`);
 }
 
-export function createStudioWindow() {
+export function createStudioWindow(): BrowserWindow {
+  const isMac = process.platform === 'darwin';
+
   win = new BrowserWindow({
-    width: 1280,
-    height: 820,
-    minWidth: 1180,
-    minHeight: 760,
-    frame: false,
+    width: 1220,
+    height: 800,
+    minWidth: 980,
+    minHeight: 640,
+    ...(isMac ? { titleBarStyle: 'hiddenInset' as const } : { frame: false }),
     show: false,
     backgroundColor: '#F4F1EA',
     webPreferences: {
@@ -28,22 +28,25 @@ export function createStudioWindow() {
   });
 
   const url = rendererUrl('studio');
-  if (url.startsWith('http')) win.loadURL(url);
-  else win.loadFile(url);
-  win.on('closed', () => (win = null));
+  if (url.startsWith('http')) void win.loadURL(url);
+  else void win.loadFile(url);
+
+  win.on('closed', () => {
+    win = null;
+  });
   return win;
 }
 
-export function showStudio() {
+export function showStudio(): void {
   if (!win || win.isDestroyed()) createStudioWindow();
   win!.show();
   win!.focus();
 }
 
-export function hideStudio() {
+export function hideStudio(): void {
   win?.hide();
 }
 
-export function getStudio() {
+export function getStudio(): BrowserWindow | null {
   return win;
 }

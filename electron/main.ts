@@ -1,207 +1,535 @@
-import { app, BrowserWindow, globalShortcut, ipcMain, Menu, shell, Tray } from 'electron';
+import {
+  app,
+  BrowserWindow,
+  clipboard,
+  globalShortcut,
+  ipcMain,
+  Menu,
+  nativeImage,
+  net,
+  protocol,
+  shell,
+  Tray,
+} from 'electron';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 
-import { createCapsuleWindow, capsuleExitPeek, flashCapsule } from './windows/capsuleWindow';
-import { showStudio, hideStudio, getStudio } from './windows/studioWindow';
-import { DoubleCopyWatcher } from './collectors/doubleCopyWatcher';
-import { startSnipSession, finishSnip, cancelSnip } from './collectors/screenSnipper';
-import { accessibilityGranted, promptAccessibility } from './collectors/activeContext';
-import { pasteNext, pasteAll, queueLength, startCycle, stopCycle, isCycleRunning, pasteFragmentById } from './collectors/paster';
-import { basket, history, settings } from './storage/localStore';
+import {
+  capsuleExitPeek,
+  createCapsuleWindow,
+  flashCapsule,
+  moveCapsuleBy,
+  setCapsuleMouseIgnore,
+  setCapsulePinned,
+} from './windows/capsuleWindow';
+import { getStudio, hideStudio, showStudio } from './windows/studioWindow';
 import { exportPng } from './windows/offscreenExporter';
+import {
+  DoubleCopyWatcher,
+  ingestDroppedPayload,
+  ingestManualText,
+  type DropPayload,
+} from './collectors/doubleCopyWatcher';
+import { cancelSnip, finishSnip, startSnipSession } from './collectors/screenSnipper';
+import { accessibilityGranted, promptAccessibility } from './collectors/activeContext';
+import {
+  configurePaster,
+  emitRuntimeState,
+  getOrderedQueue,
+  getRuntimeState,
+  pasteById,
+  pasteNext,
+  resetConsumed,
+  setCycleCursor,
+  startBurst,
+  stopBurst,
+} from './collectors/paster';
+import { basket, fragmentsDir, history, settings } from './storage/localStore';
 import { runSynth } from './synth';
-import type { CardDocument, Fragment, SynthRequest, ThemeName } from '../src/types/schema';
+import { testConnection } from '../src/services/llmClient';
+import { serializeFragmentsPlain } from '../src/services/serializers';
+import type {
+  CardDocument,
+  Fragment,
+  PasteMode,
+  SynthRequest,
+  ThemeName,
+  UserSettings,
+} from '../src/types/schema';
+
+// 必须在 app.whenReady() 前注册 weave-asset:// 为特权协议
+protocol.registerSchemesAsPrivileged([
+  {
+    scheme: 'weave-asset',
+    privileges: {
+      standard: true,
+      secure: true,
+      supportFetchAPI: true,
+      corsEnabled: true,
+    },
+  },
+]);
 
 const watcher = new DoubleCopyWatcher();
 let tray: Tray | null = null;
+let burstEscapeRegistered = false;
 
-function broadcast(channel: string, payload?: unknown) {
-  for (const w of BrowserWindow.getAllWindows()) w.webContents.send(channel, payload);
+function broadcast(channel: string, payload?: unknown): void {
+  for (const w of BrowserWindow.getAllWindows()) {
+    if (!w.isDestroyed()) {
+      w.webContents.send(channel, payload);
+    }
+  }
 }
 
-function registerHotkeys() {
-  const { summon, snip, pasteNext: hkNext, pasteAll: hkAll, toggleCollect } = settings.get().hotkeys;
+function safeRegisterShortcut(accelerator: string, handler: () => void): void {
+  const trimmed = accelerator.trim();
+  if (!trimmed) return;
+  try {
+    globalShortcut.register(trimmed, handler);
+  } catch (err) {
+    console.warn(`[hotkey] 注册失败 (${trimmed}):`, err);
+  }
+}
+
+function setBurstEscapeHotkey(active: boolean): void {
+  if (active && !burstEscapeRegistered) {
+    try {
+      burstEscapeRegistered = globalShortcut.register('Escape', () => {
+        stopBurst();
+      });
+    } catch {
+      burstEscapeRegistered = false;
+    }
+  } else if (!active && burstEscapeRegistered) {
+    try {
+      globalShortcut.unregister('Escape');
+    } catch {
+      /* 忽略 */
+    }
+    burstEscapeRegistered = false;
+  }
+}
+
+function registerHotkeys(): void {
+  const { summon, snip, toggleCollect, pasteNext: hkNext, pasteBurst: hkBurst } = settings.get().hotkeys;
   globalShortcut.unregisterAll();
-  globalShortcut.register(summon, () => {
+  burstEscapeRegistered = false;
+
+  safeRegisterShortcut(summon, () => {
     const s = getStudio();
     if (s?.isVisible()) hideStudio();
     else showStudio();
   });
-  globalShortcut.register(snip, () => {
+
+  safeRegisterShortcut(snip, () => {
     watcher.suppress(1500);
-    startSnipSession(); // 弹出区域选区，完成后经 snip:done 入队
+    void startSnipSession();
   });
-  globalShortcut.register(toggleCollect, () => {
-    setCollectMode(!settings.get().collectMode);
-    flashCapsule();
+
+  safeRegisterShortcut(toggleCollect, () => {
+    const next = !settings.get().collectMode;
+    setCollectMode(next);
+    flashCapsule({
+      kind: 'info',
+      text: next ? '连采模式已开启：单次复制自动入队' : '连采模式已关闭：恢复双击复制',
+      appName: 'SnapWeave',
+      count: basket.list().length,
+    });
   });
-  const suppress = () => watcher.suppress(800);
-  globalShortcut.register(hkNext, async () => {
-    const mode = settings.get().pasteMode;
-    const r = await pasteNext(suppress, mode);
-    if (r) {
-      if (mode === 'consume') broadcast('collector:fragment-removed', r.pasted.id);
-      flashCapsule();
+
+  safeRegisterShortcut(hkNext, async () => {
+    const res = await pasteNext();
+    if (res) {
+      broadcast('store:sync');
       refreshTray();
     }
   });
-  globalShortcut.register(hkAll, async () => {
-    if (settings.get().pasteMode === 'cycle') {
-      // 循环连发：按一次启动，再按一次停止
-      if (isCycleRunning()) {
-        const n = stopCycle();
-        console.log(`[paster] 循环粘贴结束，共 ${n} 次`);
-      } else {
-        startCycle(suppress, () => flashCapsule());
-      }
-      refreshTray();
-      return;
+
+  safeRegisterShortcut(hkBurst, () => {
+    if (getRuntimeState().burstRunning) {
+      stopBurst();
+    } else {
+      void startBurst().then(() => {
+        broadcast('store:sync');
+        refreshTray();
+      });
     }
-    const done = await pasteAll(suppress, () => flashCapsule());
-    broadcast('store:sync');
-    refreshTray();
-    return done;
   });
+
+  if (getRuntimeState().burstRunning) {
+    setBurstEscapeHotkey(true);
+  }
 }
 
-function setPasteMode(mode: 'consume' | 'cycle') {
-  if (mode === 'consume' && isCycleRunning()) stopCycle();
+function setPasteMode(mode: PasteMode): void {
+  if (getRuntimeState().burstRunning) {
+    stopBurst();
+  }
   settings.patch({ pasteMode: mode });
-  refreshTray();
-}
-
-function setCollectMode(on: boolean) {
-  watcher.collectAll = on;
-  settings.patch({ collectMode: on });
-  refreshTray();
+  emitRuntimeState();
   broadcast('store:sync');
+  refreshTray();
 }
 
-function applyLoginItem() {
-  // dev 下未签名二进制无法注册登录项，静默跳过
+function setCollectMode(on: boolean): void {
+  watcher.collectMode = on;
+  settings.patch({ collectMode: on });
+  emitRuntimeState();
+  broadcast('store:sync');
+  refreshTray();
+}
+
+function applyLoginItem(): void {
   if (!app.isPackaged) return;
   app.setLoginItemSettings({ openAtLogin: settings.get().launchAtLogin });
 }
 
-function refreshTray() {
+function refreshTray(): void {
   if (!tray) return;
   const s = settings.get();
+  const runtime = getRuntimeState();
+  const queueCount = getOrderedQueue().length;
+
   tray.setContextMenu(
     Menu.buildFromTemplate([
-      { label: '打开工坊', click: () => showStudio() },
+      { label: '打开合成工坊', click: () => showStudio() },
       {
-        label: `采集模式（每次复制都入队）`,
+        label: '连采模式（单次复制直接入队）',
         type: 'checkbox',
         checked: s.collectMode,
         click: (item) => setCollectMode(item.checked),
       },
-      { label: `暂存篮/粘贴队列（${queueLength()}）`, enabled: false },
+      { label: `暂存篮队列（${queueCount}）`, enabled: false },
       {
-        label: `粘贴：消耗式（贴完队列清空）`,
+        label: '粘贴模式：消耗式（软标记已贴）',
         type: 'radio',
         checked: s.pasteMode === 'consume',
         click: () => setPasteMode('consume'),
       },
       {
-        label: `粘贴：循环式（队列轮贴不消耗）`,
+        label: '粘贴模式：循环式（游标轮贴不消耗）',
         type: 'radio',
         checked: s.pasteMode === 'cycle',
         click: () => setPasteMode('cycle'),
       },
       {
-        label: '⏹ 停止循环连发',
-        enabled: isCycleRunning(),
+        label: '停止连发粘贴 (Esc)',
+        enabled: runtime.burstRunning,
         click: () => {
-          stopCycle();
+          stopBurst();
           refreshTray();
         },
       },
       { type: 'separator' },
-      { label: '退出', click: () => app.quit() },
+      { label: '退出 SnapWeave', click: () => app.quit() },
     ]),
   );
 }
 
-function createTray() {
-  // 占位图标：16x16 透明模板图（正式图标在 M4 交付）
-  tray = new Tray(path.join(__dirname, '../build/trayTemplate.png'));
+function createTray(): void {
+  let img = nativeImage.createFromPath(path.join(__dirname, '../build/trayTemplate.png'));
+  if (img.isEmpty()) img = nativeImage.createFromPath(path.join(__dirname, '../build/icon.png'));
+  tray = new Tray(img);
   tray.setToolTip('SnapWeave 拾片');
+  tray.setTitle(' 拾 ');
+  (tray as unknown as { setDisplayHighlightMode?: (m: string) => void }).setDisplayHighlightMode?.('always');
   refreshTray();
 }
 
+function registerWeaveAssetProtocol(): void {
+  protocol.handle('weave-asset', (request) => {
+    try {
+      const url = new URL(request.url);
+      const rawJoined =
+        url.hostname === 'fragments'
+          ? url.pathname.replace(/^\/+/, '')
+          : `${url.hostname}${url.pathname}`.replace(/^\/+/, '');
+      const decoded = decodeURIComponent(rawJoined);
+      const normalized = path.posix.normalize(decoded);
+      const cleanRel = normalized.startsWith('fragments/')
+        ? normalized.slice('fragments/'.length)
+        : normalized;
+
+      if (!cleanRel || cleanRel.includes('..') || path.isAbsolute(cleanRel)) {
+        return new Response('Forbidden', { status: 403 });
+      }
+
+      const baseDir = path.resolve(fragmentsDir());
+      const targetPath = path.resolve(baseDir, cleanRel);
+      if (!targetPath.startsWith(baseDir + path.sep)) {
+        return new Response('Forbidden', { status: 403 });
+      }
+
+      return net.fetch(pathToFileURL(targetPath).toString());
+    } catch {
+      return new Response('Bad Request', { status: 400 });
+    }
+  });
+}
+
+function ingestAndBroadcast(frag: Fragment): void {
+  const activeList = basket.add(frag);
+  broadcast('collector:fragment-added', frag);
+  broadcast('store:sync');
+  emitRuntimeState();
+  refreshTray();
+  flashCapsule(frag, activeList.length);
+}
+
 app.whenReady().then(() => {
+  registerWeaveAssetProtocol();
+
   if (process.platform === 'darwin') app.dock?.hide();
+  Menu.setApplicationMenu(
+    Menu.buildFromTemplate([
+      {
+        label: app.name,
+        submenu: [{ label: '退出 SnapWeave', accelerator: 'CmdOrCtrl+Q', click: () => app.quit() }],
+      },
+      { role: 'editMenu' },
+    ]),
+  );
+
+  configurePaster({
+    suppress: (ms = 900) => watcher.suppress(ms),
+    onRuntimeChange: (state) => {
+      broadcast('runtime:state', state);
+      refreshTray();
+    },
+    onBurstActiveChange: (active) => {
+      setBurstEscapeHotkey(active);
+      refreshTray();
+    },
+  });
+
   createCapsuleWindow();
   createTray();
-  watcher.collectAll = settings.get().collectMode;
+
+  watcher.collectMode = settings.get().collectMode;
   applyLoginItem();
-  // 每次启动检查辅助功能权限：未授权直接跳授权页（粘贴模拟/来源捕获都依赖它）
-  if (process.platform === 'darwin' && !accessibilityGranted()) promptAccessibility();
+  if (process.platform === 'darwin' && !accessibilityGranted()) {
+    promptAccessibility();
+  }
+
   watcher.start();
   registerHotkeys();
 
-  watcher.on('fragment', (frag) => {
-    basket.add(frag);
-    broadcast('collector:fragment-added', frag);
-    flashCapsule();
+  watcher.on('fragment', (frag: Fragment) => {
+    ingestAndBroadcast(frag);
   });
 });
 
-// ---- IPC ----
-ipcMain.handle('basket:list', () => basket.list());
-ipcMain.handle('basket:remove', (_e, id: string) => basket.remove(id));
+// ---- IPC 通信层（严格对齐 03-DATA-AND-PROMPTS.md §2） ----
+
+ipcMain.on('capsule:mouse-ignore', (_e, ignore: boolean) => {
+  setCapsuleMouseIgnore(Boolean(ignore));
+});
+
+ipcMain.on('capsule:set-pinned', (_e, pinned: boolean) => {
+  setCapsulePinned(Boolean(pinned));
+});
+
+ipcMain.on('capsule:move-by', (_e, dx: number, dy: number) => {
+  moveCapsuleBy(Number(dx) || 0, Number(dy) || 0);
+});
+
+ipcMain.handle('capsule:exit-peek', () => capsuleExitPeek());
+
 ipcMain.handle('studio:open', () => {
   capsuleExitPeek();
   showStudio();
 });
-ipcMain.handle('capsule:exit-peek', () => capsuleExitPeek());
-ipcMain.handle('paste:fragment', async (_e, id: string) => {
-  const r = await pasteFragmentById(id, () => watcher.suppress(800));
-  if (r.ok) flashCapsule();
-  return r; // {ok, keystroke} —— keystroke=false 表示缺辅助功能权限
+
+ipcMain.handle('basket:list', () => basket.list());
+
+ipcMain.handle('basket:add-manual', (_e, text: string) => {
+  const frag = ingestManualText(text);
+  if (!frag) throw new Error('请输入有效的碎片文本');
+  ingestAndBroadcast(frag);
+  return frag;
 });
+
+ipcMain.handle('basket:drop', async (_e, payload: DropPayload) => {
+  const frag = await ingestDroppedPayload(payload);
+  if (frag) ingestAndBroadcast(frag);
+  return frag;
+});
+
+ipcMain.handle('basket:update', (_e, id: string, patch: Partial<Fragment>) => {
+  const updated = basket.update(id, patch);
+  broadcast('store:sync');
+  emitRuntimeState();
+  refreshTray();
+  return updated;
+});
+
+ipcMain.handle('basket:reorder', (_e, orderedIds: string[]) => {
+  const next = basket.reorder(orderedIds);
+  broadcast('store:sync');
+  emitRuntimeState();
+  refreshTray();
+  return next;
+});
+
+ipcMain.handle('basket:remove', (_e, id: string) => {
+  basket.remove(id);
+  broadcast('collector:fragment-removed', id);
+  broadcast('store:sync');
+  emitRuntimeState();
+  refreshTray();
+});
+
+ipcMain.handle('basket:clear', () => {
+  const archivedIds = basket.clearActive();
+  broadcast('store:sync');
+  emitRuntimeState();
+  refreshTray();
+  return { archivedIds };
+});
+
+ipcMain.handle('basket:undo-clear', (_e, ids: string[]) => {
+  basket.undoClear(ids);
+  broadcast('store:sync');
+  emitRuntimeState();
+  refreshTray();
+});
+
+ipcMain.handle('basket:copy-merged', (_e, ids: string[]) => {
+  const active = getOrderedQueue();
+  const selected =
+    Array.isArray(ids) && ids.length > 0
+      ? ids.map((id) => active.find((f) => f.id === id)).filter((f): f is Fragment => !!f)
+      : active;
+  const merged = serializeFragmentsPlain(selected, true);
+  watcher.suppress(900);
+  clipboard.writeText(merged);
+});
+
+ipcMain.handle('paste:by-id', (_e, id: string, copyOnly = false) => pasteById(id, copyOnly));
+
+ipcMain.handle('paste:fragment', async (_e, id: string) => {
+  const res = await pasteById(id, false);
+  return { ok: res.ok, keystroke: res.keystrokeSimulated, keystrokeSimulated: res.keystrokeSimulated };
+});
+
+ipcMain.handle('paste:next', async () => {
+  const res = await pasteNext();
+  broadcast('store:sync');
+  refreshTray();
+  return res;
+});
+
+ipcMain.handle('paste:start-burst', () => {
+  void startBurst().then(() => {
+    broadcast('store:sync');
+    refreshTray();
+  });
+});
+
+ipcMain.handle('paste:stop-burst', () => {
+  stopBurst();
+  refreshTray();
+});
+
+ipcMain.handle('paste:reset-consumed', () => {
+  resetConsumed();
+  broadcast('store:sync');
+  refreshTray();
+});
+
+ipcMain.handle('paste:clear-consumed', () => {
+  basket.clearConsumed();
+  broadcast('store:sync');
+  emitRuntimeState();
+  refreshTray();
+});
+
+ipcMain.handle('paste:set-cycle-cursor', (_e, id: string) => {
+  setCycleCursor(id);
+});
+
+ipcMain.handle('runtime:get', () => getRuntimeState());
+
 ipcMain.handle('access:status', () => accessibilityGranted());
 ipcMain.handle('access:request', () => {
   promptAccessibility();
   return true;
 });
+
 ipcMain.handle('settings:get', () => settings.get());
-ipcMain.handle('settings:set', (_e, partial: Partial<ReturnType<typeof settings.get>>) => {
-  settings.patch(partial);
+ipcMain.handle('settings:set', (_e, partial: Partial<UserSettings>) => {
+  const next = settings.patch(partial);
   if ('launchAtLogin' in partial) applyLoginItem();
   if (partial.hotkeys) registerHotkeys();
-  if ('collectMode' in partial) setCollectMode(!!partial.collectMode);
+  if ('collectMode' in partial) watcher.collectMode = next.collectMode;
   broadcast('store:sync');
+  emitRuntimeState();
+  refreshTray();
+  return next;
 });
+
 ipcMain.handle('history:list', () => history.list());
-ipcMain.handle('mode:collect', (_e, on: boolean) => setCollectMode(on));
-ipcMain.on('snip:done', async (_e, rect) => {
-  watcher.suppress(800);
-  const frag = await finishSnip(rect);
-  if (frag) {
-    basket.add(frag);
-    broadcast('collector:fragment-added', frag);
-    flashCapsule();
+ipcMain.handle('mode:collect', (_e, on: boolean) => setCollectMode(Boolean(on)));
+
+ipcMain.handle('synth:request', (e, req: SynthRequest) => runSynth(e.sender, req));
+ipcMain.handle('llm:test-connection', (_e, cfg: Partial<UserSettings>) => testConnection(cfg));
+
+ipcMain.handle(
+  'export:png',
+  async (_e, card: CardDocument, theme: ThemeName, fragments: Fragment[], watermark?: boolean) => {
+    const showWatermark = typeof watermark === 'boolean' ? watermark : settings.get().showWatermark;
+    const filePath = await exportPng(card, theme, fragments ?? [], showWatermark, () => {
+      watcher.suppress(900);
+    });
+    return { ok: true, filePath };
+  },
+);
+
+ipcMain.handle('clipboard:copy-rich', (_e, html: string, plain: string) => {
+  watcher.suppress(900);
+  if (html && html.trim().length > 0) {
+    clipboard.write({ html, text: plain });
+  } else {
+    clipboard.writeText(plain);
   }
 });
-ipcMain.on('snip:cancel', () => cancelSnip());
-ipcMain.handle('shell:open-external', (_e, url: string) => shell.openExternal(url));
-ipcMain.handle('synth:request', (e, req: SynthRequest) => runSynth(e.sender, req));
-ipcMain.handle('export:png', (_e, card: CardDocument, theme: ThemeName, fragments: Fragment[]) => {
-  watcher.suppress(800);
-  return exportPng(card, theme, fragments ?? []);
+
+ipcMain.on('snip:done', async (_e, rect: { x: number; y: number; w: number; h: number }) => {
+  watcher.suppress(900);
+  const frag = await finishSnip(rect);
+  if (frag) {
+    ingestAndBroadcast(frag);
+  }
 });
-ipcMain.handle('window:control', (_e, op: 'min' | 'max' | 'close') => {
-  const w = BrowserWindow.fromWebContents(_e.sender);
-  if (op === 'min') w?.minimize();
-  if (op === 'max') (w?.isMaximized() ? w.unmaximize() : w?.maximize());
-  if (op === 'close') w?.hide();
+
+ipcMain.on('snip:cancel', () => cancelSnip());
+
+ipcMain.handle('shell:open-external', (_e, url: string) => {
+  if (typeof url === 'string' && /^https?:\/\//i.test(url.trim())) {
+    return shell.openExternal(url.trim());
+  }
+  return undefined;
+});
+
+ipcMain.handle('window:control', (e, op: 'min' | 'max' | 'close' | 'quit') => {
+  if (op === 'quit') {
+    app.quit();
+    return;
+  }
+  const w = BrowserWindow.fromWebContents(e.sender);
+  if (!w || w.isDestroyed()) return;
+  if (op === 'min') w.minimize();
+  else if (op === 'max') w.isMaximized() ? w.unmaximize() : w.maximize();
+  else if (op === 'close') w.hide();
 });
 
 app.on('will-quit', () => {
+  stopBurst();
   watcher.stop();
   globalShortcut.unregisterAll();
 });
+
 app.on('window-all-closed', () => {
   /* 常驻工具：不退出 */
 });
