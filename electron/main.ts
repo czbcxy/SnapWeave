@@ -135,6 +135,8 @@ app.whenReady().then(() => {
   createTray();
   watcher.collectAll = settings.get().collectMode;
   applyLoginItem();
+  // 每次启动检查辅助功能权限：未授权直接跳授权页（粘贴模拟/来源捕获都依赖它）
+  if (process.platform === 'darwin' && !accessibilityGranted()) promptAccessibility();
   watcher.start();
   registerHotkeys();
 
