@@ -116,24 +116,31 @@ export function resetConsumed(): void {
   emitRuntimeState();
 }
 
-function writeFragmentToClipboard(f: Fragment, pasteFormat: 'plain' | 'rich'): void {
+function writeFragmentToClipboard(
+  f: Fragment,
+  pasteFormat: 'plain' | 'rich',
+  appendNewline = false,
+): boolean {
   if ((f.kind === 'image' || f.kind === 'snip') && f.imagePath) {
     const absPath = path.join(app.getPath('userData'), f.imagePath);
     const img = nativeImage.createFromPath(absPath);
     if (!img.isEmpty()) {
       clipboard.writeImage(img);
-      return;
+      return false;
     }
   }
+  const withNl = (t: string) => (appendNewline && !t.endsWith('\n') ? `${t}\n` : t);
   if (f.kind === 'file' && f.filePaths?.length) {
-    clipboard.writeText(f.filePaths.join('\n'));
-    return;
+    clipboard.writeText(withNl(f.filePaths.join('\n')));
+    return appendNewline;
   }
   if (f.kind === 'rich' && f.html && pasteFormat === 'rich') {
-    clipboard.write({ text: f.text, html: f.html });
-    return;
+    const html = appendNewline ? `${f.html}<br>` : f.html;
+    clipboard.write({ text: withNl(f.text), html });
+    return appendNewline;
   }
-  clipboard.writeText(f.text);
+  clipboard.writeText(withNl(f.text));
+  return appendNewline;
 }
 
 function execShort(file: string, args: string[], timeout = 1500): Promise<boolean> {
@@ -183,9 +190,16 @@ async function executePasteStep(
   options: { copyOnly?: boolean; separator?: BurstSeparator } = {},
 ): Promise<{ ok: boolean; keystrokeSimulated: boolean }> {
   const s = settings.get();
+  const sep: BurstSeparator =
+    options.separator ??
+    (s.burstSeparator === 'enter' || s.burstSeparator === 'tab' ? s.burstSeparator : 'none');
 
   hooks.suppress(900);
-  writeFragmentToClipboard(frag, s.pasteFormat);
+  const embeddedNewline = writeFragmentToClipboard(
+    frag,
+    s.pasteFormat,
+    !options.copyOnly && sep === 'enter',
+  );
 
   if (options.copyOnly) {
     return { ok: true, keystrokeSimulated: false };
@@ -193,11 +207,16 @@ async function executePasteStep(
 
   await sleep(35);
   const keystrokeSimulated = await simulateKeyAction('paste');
-  await sleep(60);
+  await sleep(sep === 'tab' ? 90 : 60);
 
-  if (keystrokeSimulated && (options.separator === 'enter' || options.separator === 'tab')) {
-    await simulateKeyAction(options.separator);
-    await sleep(40);
+  if (keystrokeSimulated) {
+    if (sep === 'tab') {
+      await simulateKeyAction('tab');
+      await sleep(40);
+    } else if (sep === 'enter' && !embeddedNewline) {
+      await simulateKeyAction('enter');
+      await sleep(40);
+    }
   }
 
   return { ok: true, keystrokeSimulated };

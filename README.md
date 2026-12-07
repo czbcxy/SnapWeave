@@ -18,6 +18,14 @@
 
 ---
 
+## 界面预览
+
+| 边缘微光胶囊 · 全能快贴控制台 | 合成工坊 · 杂志级图文卡片与溯源联动 |
+| :---: | :---: |
+| <img src="docs/screenshots/capsule.png" width="260" alt="SnapWeave 边缘胶囊快贴控制台" /> | <img src="docs/screenshots/studio.jpg" width="600" alt="SnapWeave 合成工坊三栏工作台" /> |
+
+---
+
 ## 核心功能特性
 
 ### 1. 四路无感采集（Collect）
